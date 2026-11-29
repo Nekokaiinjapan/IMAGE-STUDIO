@@ -5,7 +5,7 @@
   'use strict';
 
   const LS_KEY = 'imagestudio.v1';
-  const APP_VERSION = '1.0.3';
+  const APP_VERSION = '1.0.4';
   const DB_NAME = 'imagestudio';
   const DB_STORE = 'records';
   const CUSTOM = '__custom__';
@@ -13,7 +13,7 @@
   const PRESETS = {
     openai: {
       baseUrl: 'https://api.openai.com/v1',
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2', 'gpt-image-1.5', 'gpt-image-1-mini'],
+      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst'],
       defaultModel: 'gpt-image-2.5-flare',
     },
     openrouter: {
@@ -21,7 +21,8 @@
       models: [
         'openai/gpt-image-2.6-flare', 'openai/gpt-image-2.6-sunburst',
         'openai/gpt-image-2.5-flare', 'openai/gpt-image-2.5-sunburst',
-        'openai/gpt-image-2',
+        'microsoft/mai-image-2.7', 'microsoft/mai-image-2.7-flash',
+        'x-ai/grok-imagine-image-2.0',
         'bytedance-seed/seedream-5-5', 'bytedance-seed/seedream-5-0-pro',
         'google/gemini-3-pro-image-preview', 'qwen/qwen-image-2.1-pro',
         'black-forest-labs/flux-3-image',
@@ -37,8 +38,6 @@
         'seedream-5.0-pro',
         'gpt-image-2.5-flare',
         'gpt-image-2.5-sunburst',
-        'gpt-image-2',
-        'gpt-image-1.5',
         'seedream-5.0-flash',
         'flux-3-image',
         'qwen-image-2.1-pro',
@@ -65,7 +64,7 @@
     sizeSelect: $('#sizeSelect'), size: $('#size'),
     resolutionField: $('#resolutionField'), resolution: $('#resolution'),
     quality: $('#quality'), background: $('#background'), format: $('#format'), n: $('#n'),
-    compression: $('#compression'), moderation: $('#moderation'), fidelity: $('#fidelity'),
+    compression: $('#compression'), moderation: $('#moderation'),
     btnRun: $('#btnRun'), btnCancel: $('#btnCancel'), status: $('#status'),
     results: $('#results'), empty: $('#empty'),
     history: $('#history'), historyEmpty: $('#historyEmpty'), historyCount: $('#historyCount'),
@@ -350,11 +349,6 @@
       sizeField.hidden = state.provider === 'openrouter' && caps && !(caps.aspect_ratio?.length);
     }
 
-    // 细节保真只对 gpt-image-1.x 有效，其他情况隐藏，别摆个没用的选项
-    const fidelityField = el.fidelity?.closest('.field');
-    if (fidelityField) {
-      fidelityField.hidden = state.provider === 'openrouter' || !/^gpt-image-1(\.|-)/.test(currentModel());
-    }
 
     if (state.provider !== 'openrouter' || !list.length) {
       el.resolutionField.hidden = true;
@@ -417,11 +411,6 @@
       }
       const mod = el.moderation.value;
       if (mod && mod !== 'auto') p.moderation = mod;
-      // 细节保真只有 gpt-image-1.x 支持，其他模型传了会报错
-      if (/^gpt-image-1(\.|-)/.test(model)) {
-        const fid = el.fidelity ? el.fidelity.value : 'auto';
-        if (fid && fid !== 'auto') p.input_fidelity = fid;
-      }
     } else {
       p.response_format = 'b64_json';
     }
