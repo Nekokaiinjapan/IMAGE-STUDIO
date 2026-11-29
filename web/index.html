@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#fbf9ff" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>Image Studio</title>
+  <link rel="icon" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <button class="logo-btn" id="logoBtn" type="button" title="点击查看大图">
+        <img class="logo" data-logo src="./icon.png" alt="Image Studio" />
+      </button>
+      <div class="brand-text">
+        <h1>Image Studio</h1>
+        <p class="tagline">文生图 · 图片编辑 · 本地存档</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="keyState" class="pill is-warn">未配置 Key</span>
+      <button id="btnTheme" class="btn btn-icon" type="button" title="切换主题">☾</button>
+      <button id="btnSettings" class="btn btn-ghost" type="button">设置</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel composer">
+      <div class="tabs" id="modeTabs">
+        <button type="button" class="tab is-active" data-mode="generate">文生图</button>
+        <button type="button" class="tab" data-mode="edit">图片编辑</button>
+      </div>
+
+      <div class="field" id="uploadBlock" hidden>
+        <div class="field-head">
+          <span class="label">原图</span>
+          <span class="hint" id="uploadHint">最多 16 张 · 从相册选</span>
+        </div>
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" class="file-input" accept="image/png,image/jpeg,image/webp" multiple />
+          <strong>点击选择照片</strong>
+          <span>从相册选，或直接拍照</span>
+        </div>
+        <div class="thumbs" id="thumbs"></div>
+        <label class="mask-row">
+          <span>局部重绘遮罩</span>
+          <input type="file" id="maskInput" accept="image/png,image/webp" />
+          <span class="hint" id="maskName">可选</span>
+        </label>
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="label" id="promptLabel">提示词</span>
+          <span class="hint" id="promptCount">0 字</span>
+        </div>
+        <textarea id="prompt" rows="5" placeholder="描述你想要的画面，例如：清晨的京都小巷，湿漉的青石板，暖色灯笼，胶片质感"></textarea>
+        <div class="chips" id="promptChips">
+          <button type="button" class="chip" data-prompt="胶片质感，柔和自然光，浅景深">胶片质感</button>
+          <button type="button" class="chip" data-prompt="扁平矢量插画，简洁配色，白色背景">扁平插画</button>
+          <button type="button" class="chip" data-prompt="赛博朋克城市夜景，霓虹灯反射在雨水上，电影感">赛博朋克</button>
+          <button type="button" class="chip" data-prompt="水彩晕染风格，纸张纹理，留白构图">水彩</button>
+          <button type="button" class="chip" data-prompt="3D 渲染，柔和棚拍布光，磨砂塑料质感">3D 渲染</button>
+        </div>
+      </div>
+
+      <div class="params">
+        <label class="field field-wide">
+          <span class="label">模型</span>
+          <select id="modelSelect"></select>
+          <input id="model" placeholder="自定义模型 ID" spellcheck="false" autocomplete="off" hidden />
+        </label>
+        <label class="field">
+          <span class="label">尺寸</span>
+          <select id="sizeSelect">
+            <option value="1024x1024">1024×1024 · 1:1</option>
+            <option value="1536x1024">1536×1024 · 3:2</option>
+            <option value="1024x1536">1024×1536 · 2:3</option>
+            <option value="1536x864">1536×864 · 16:9</option>
+            <option value="864x1536">864×1536 · 9:16</option>
+            <option value="auto">auto</option>
+            <option value="__custom__">自定义…</option>
+          </select>
+          <input id="size" placeholder="如 1920x1080" spellcheck="false" autocomplete="off" hidden />
+        </label>
+        <label class="field" id="resolutionField" hidden>
+          <span class="label">清晰度</span>
+          <select id="resolution"></select>
+        </label>
+        <label class="field">
+          <span class="label">质量</span>
+          <select id="quality">
+            <option value="auto">auto</option>
+            <option value="low">low</option>
+            <option value="medium" selected>medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="label">背景</span>
+          <select id="background">
+            <option value="auto">auto</option>
+            <option value="opaque">opaque</option>
+            <option value="transparent">transparent</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="label">格式</span>
+          <select id="format">
+            <option value="png">png</option>
+            <option value="jpeg">jpeg</option>
+            <option value="webp">webp</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="label">数量</span>
+          <select id="n">
+            <option value="1">1 张</option>
+            <option value="2">2 张</option>
+            <option value="3">3 张</option>
+            <option value="4">4 张</option>
+          </select>
+        </label>
+      </div>
+
+      <details class="advanced">
+        <summary>高级选项</summary>
+        <div class="params">
+          <label class="field">
+            <span class="label">压缩率</span>
+            <input id="compression" type="number" min="0" max="100" value="90" />
+          </label>
+          <label class="field">
+            <span class="label">内容审核</span>
+            <select id="moderation">
+              <option value="auto">auto</option>
+              <option value="low">low</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="label">细节保真</span>
+            <select id="fidelity">
+              <option value="auto">auto</option>
+              <option value="high">high</option>
+              <option value="low">low</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="label">上传方式</span>
+            <select id="uploadMode">
+              <option value="auto">自动</option>
+              <option value="json">JSON</option>
+              <option value="multipart">multipart</option>
+            </select>
+          </label>
+        </div>
+      </details>
+
+      <div class="actions">
+        <button type="button" id="btnRun" class="btn btn-primary">生成图片</button>
+        <button type="button" id="btnCancel" class="btn btn-ghost" hidden>取消</button>
+      </div>
+
+      <div class="status" id="status" hidden></div>
+    </section>
+
+    <section class="panel stage">
+      <div class="stage-head">
+        <h2>结果 <span class="hint" id="resultCount"></span></h2>
+        <div class="stage-tools">
+          <button type="button" id="btnOpenOutput" class="btn btn-ghost btn-sm">保存全部</button>
+          <button type="button" id="btnClear" class="btn btn-ghost btn-sm">清空画面</button>
+        </div>
+      </div>
+
+      <div class="results" id="results"></div>
+      <div class="empty" id="empty">
+        <img class="empty-logo" data-logo src="./icon.png" alt="" />
+        <strong>还没有图片</strong>
+        左边写好提示词，点「生成图片」就行。图片只存在这台设备上。
+      </div>
+
+      <div class="history-block">
+        <div class="history-head">
+          <h3>历史记录</h3>
+          <span class="hint" id="historyCount"></span>
+        </div>
+        <div class="history" id="history"></div>
+        <div class="history-empty" id="historyEmpty">暂无历史</div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="settingsDialog" class="dialog">
+  <form id="settingsForm" method="dialog">
+    <div class="dialog-head">
+      <img class="dialog-logo" data-logo src="./icon.png" alt="" />
+      <div>
+        <h2>连接设置</h2>
+        <p class="note">Key 只保存在这台设备上，不会上传到任何服务器。</p>
+      </div>
+    </div>
+
+    <label class="field">
+      <span class="label">服务类型</span>
+      <select id="setProvider">
+        <option value="openai">OpenAI 官方 / 兼容中转</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="custom">自定义（OpenAI 兼容）</option>
+      </select>
+      <span class="hint" id="providerHint"></span>
+    </label>
+
+    <label class="field">
+      <span class="label">API 地址（Base URL）</span>
+      <input id="setBaseUrl" type="text" spellcheck="false" placeholder="https://api.openai.com/v1" />
+      <span class="hint">以 /v1 结尾；自定义时填中转站或自建服务地址</span>
+    </label>
+
+    <label class="field">
+      <span class="label">API Key</span>
+      <input id="setApiKey" type="password" spellcheck="false" placeholder="sk-..." autocomplete="off" />
+      <span class="hint" id="envKeyHint"></span>
+    </label>
+
+    <label class="check-row">
+      <input type="checkbox" id="setRemember" checked />
+      保存在这台设备上
+    </label>
+
+    <label class="check-row">
+      <input type="checkbox" id="setStream" checked />
+      流式预览（先看草稿再逐步变清晰）
+    </label>
+
+    <label class="check-row">
+      <input type="checkbox" id="setNotify" checked />
+      生成时显示通知
+    </label>
+    <p class="warn-hint" id="notifyWarning" hidden>
+      关闭通知后将无法后台运行：切到后台或锁屏时，生成可能被系统中断。
+    </p>
+
+    <div class="field">
+      <span class="label">主题</span>
+      <div class="theme-pick" id="themePick">
+        <button type="button" class="theme-option" data-theme-value="light">
+          <span class="theme-dot theme-dot-light"></span>
+          <span>白金模式</span>
+        </button>
+        <button type="button" class="theme-option" data-theme-value="dark">
+          <span class="theme-dot theme-dot-dark"></span>
+          <span>黑夜模式</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="test-result" id="testResult"></div>
+
+    <div class="version-line" id="appVersion"></div>
+
+    <div class="dialog-foot">
+      <button type="button" id="btnTest" class="btn btn-ghost">测试连接</button>
+      <button type="button" id="btnSettingsCancel" class="btn btn-ghost">取消</button>
+      <button type="button" id="btnSettingsSave" class="btn btn-primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="lightbox" id="lightbox" hidden>
+  <button type="button" class="lightbox-close" id="lightboxClose">✕</button>
+  <img id="lightboxImg" alt="生成结果" />
+  <div class="lightbox-bar">
+    <span id="lightboxMeta"></span>
+    <button type="button" class="btn btn-sm" id="lightboxCopy">复制提示词</button>
+    <a class="btn btn-sm" id="lightboxDownload" href="#" download>保存</a>
+  </div>
+</div>
+
+<div class="logo-viewer" id="logoViewer" hidden>
+  <img id="logoViewerImg" alt="Image Studio" />
+  <span class="logo-viewer-hint">点击任意处关闭</span>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
+
+<script src="./caps.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>
