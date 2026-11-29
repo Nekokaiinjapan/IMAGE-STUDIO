@@ -88,10 +88,3 @@ image-studio/
 ├─ dist/ImageStudio-1.0.0-release.apk
 └─ preview-*.png
 ```
-
-## 说明
-
-- 当前版本 **1.0.0**（设置弹窗底部能看到）
-- 从早期桌面版 WebUI 拆分而来，命名统一为 Image Studio
-- 图像接口是同步的：一次请求挂 30~90 秒，没有任务号可轮询；「后台运行」就是保住这条连接
-- 目前只构建 Android；iOS 需要 Mac + Xcode 另做
