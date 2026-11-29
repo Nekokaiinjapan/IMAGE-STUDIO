@@ -5,7 +5,7 @@
   'use strict';
 
   const LS_KEY = 'imagestudio.v1';
-  const APP_VERSION = '1.0.1';
+  const APP_VERSION = '1.0.2';
   const DB_NAME = 'imagestudio';
   const DB_STORE = 'records';
   const CUSTOM = '__custom__';
@@ -79,6 +79,7 @@
     btnTest: $('#btnTest'), btnSettingsSave: $('#btnSettingsSave'), btnSettingsCancel: $('#btnSettingsCancel'),
     lightbox: $('#lightbox'), lightboxImg: $('#lightboxImg'), lightboxMeta: $('#lightboxMeta'),
     lightboxDownload: $('#lightboxDownload'), lightboxClose: $('#lightboxClose'), lightboxCopy: $('#lightboxCopy'),
+    lightboxDelete: $('#lightboxDelete'), btnClearHistory: $('#btnClearHistory'),
     toasts: $('#toasts'), btnClear: $('#btnClear'), btnOpenOutput: $('#btnOpenOutput'),
     promptChips: $('#promptChips'), uploadHint: $('#uploadHint'),
     logoBtn: $('#logoBtn'), logoViewer: $('#logoViewer'), logoViewerImg: $('#logoViewerImg'),
@@ -269,6 +270,16 @@
     return new Promise((resolve, reject) => {
       const tx = db.transaction(DB_STORE, 'readwrite');
       tx.objectStore(DB_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function dbClear() {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      tx.objectStore(DB_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -591,30 +602,36 @@
     let buffer = '';
     let completed = null;
 
+    const handleFrame = (frame) => {
+      let data = '';
+      for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      if (!data || data === '[DONE]') return;
+      let event;
+      try {
+        event = JSON.parse(data);
+      } catch {
+        return;
+      }
+      const type = event.type || '';
+      if (type.endsWith('partial_image')) showLive(event.b64_json);
+      else if (type.endsWith('completed')) completed = event;
+      else if (type === 'error' || event.error) throw new Error(event.error?.message || '生成失败');
+    };
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() || '';
-      for (const frame of frames) {
-        let data = '';
-        for (const line of frame.split(/\r?\n/)) {
-          if (line.startsWith('data:')) data += line.slice(5).trim();
-        }
-        if (!data || data === '[DONE]') continue;
-        let event;
-        try {
-          event = JSON.parse(data);
-        } catch {
-          continue;
-        }
-        const type = event.type || '';
-        if (type.endsWith('partial_image')) showLive(event.b64_json);
-        else if (type.endsWith('completed')) completed = event;
-        else if (type === 'error' || event.error) throw new Error(event.error?.message || '生成失败');
-      }
+      for (const frame of frames) handleFrame(frame);
     }
+
+    // 结尾可能没有 \n\n，把残留缓冲也解析一次，避免丢掉最后一张图
+    buffer += decoder.decode();
+    if (buffer.trim()) handleFrame(buffer);
 
     if (!completed) throw new Error('流结束了但没有拿到最终图片');
     await collect({ data: [{ b64_json: completed.b64_json, media_type: completed.media_type }], usage: completed.usage }, meta);
@@ -709,12 +726,31 @@
 
   /* ---------------------------------------------------------------- 渲染 */
 
-  function urlFor(record) {
-    if (record.blob) return URL.createObjectURL(record.blob);
-    return record.remoteUrl || '';
+  // 对象 URL 分池管理，重绘前统一回收，避免长期使用内存只涨不降
+  const pools = { results: [], history: [], thumbs: [] };
+  let lightboxUrl = null;
+
+  function makeUrl(record, poolName) {
+    if (!record.blob) return record.remoteUrl || '';
+    const url = URL.createObjectURL(record.blob);
+    if (poolName && pools[poolName]) pools[poolName].push(url);
+    return url;
+  }
+
+  function releasePool(name) {
+    for (const url of pools[name]) URL.revokeObjectURL(url);
+    pools[name] = [];
+  }
+
+  function extOf(mime) {
+    const m = String(mime || '');
+    if (/jpe?g/i.test(m)) return 'jpg';
+    if (/webp/i.test(m)) return 'webp';
+    return 'png';
   }
 
   function renderResults() {
+    releasePool('results');
     el.results.innerHTML = '';
     for (const record of state.records) el.results.appendChild(buildCard(record));
     el.empty.hidden = state.records.length > 0;
@@ -731,7 +767,6 @@
   }
 
   async function saveRecord(record) {
-    const name = `imagestudio-${record.id}.png`;
     let blob = record.blob;
     // 只有远程地址的记录（中转站返回 url 且跨域下载失败）在这里再试一次
     if (!blob && record.remoteUrl) {
@@ -743,12 +778,14 @@
       }
     }
     if (!blob) return toast('这张图没有可保存的数据（远程图片无法下载）', 'error');
+    // 扩展名跟随实际格式，别把 jpeg/webp 存成 .png
+    const name = `imagestudio-${record.id}.${extOf(blob.type || record.mime)}`;
 
     const bridge = window.AndroidBridge;
     if (bridge && typeof bridge.saveImage === 'function') {
       try {
         const buffer = new Uint8Array(await blob.arrayBuffer());
-        const result = String(bridge.saveImage(bytesToBase64(buffer), name));
+        const result = String(bridge.saveImage(bytesToBase64(buffer), name, blob.type || 'image/png'));
         if (result.startsWith('ok')) toast('已保存到相册', 'ok');
         else toast(`保存失败：${result.slice(3) || result}`, 'error');
       } catch (err) {
@@ -767,6 +804,13 @@
     toast('已开始下载', 'ok');
   }
 
+  async function deleteRecord(record) {
+    await dbDelete(record.id);
+    state.records = state.records.filter((r) => r.id !== record.id);
+    renderResults();
+    await refreshHistory();
+  }
+
   function buildCard(record) {
     const card = document.createElement('article');
     card.className = 'card';
@@ -777,7 +821,7 @@
     open.type = 'button';
     open.className = 'card-img';
     const img = document.createElement('img');
-    img.src = urlFor(record);
+    img.src = makeUrl(record, 'results');
     img.alt = record.prompt?.slice(0, 30) || '结果';
     img.loading = 'lazy';
     open.appendChild(img);
@@ -815,10 +859,7 @@
     del.className = 'btn btn-sm';
     del.textContent = '删除';
     del.addEventListener('click', async () => {
-      await dbDelete(record.id);
-      state.records = state.records.filter((r) => r.id !== record.id);
-      renderResults();
-      refreshHistory();
+      await deleteRecord(record);
     });
 
     actions.append(save, copy, del);
@@ -833,6 +874,7 @@
     } catch {
       items = [];
     }
+    releasePool('history');
     el.history.innerHTML = '';
     for (const item of items) {
       const btn = document.createElement('button');
@@ -840,8 +882,10 @@
       btn.className = 'history-item';
       btn.title = item.prompt || '';
       const img = document.createElement('img');
-      img.src = urlFor(item);
+      img.src = makeUrl(item, 'history');
       img.alt = item.prompt?.slice(0, 20) || '历史';
+      img.loading = 'lazy';
+      img.decoding = 'async';
       btn.appendChild(img);
       btn.addEventListener('click', () => openLightbox(item));
       el.history.appendChild(btn);
@@ -852,17 +896,24 @@
 
   function openLightbox(record) {
     state.lightboxRecord = record;
-    el.lightboxImg.src = urlFor(record);
+    if (lightboxUrl) URL.revokeObjectURL(lightboxUrl);
+    lightboxUrl = record.blob ? URL.createObjectURL(record.blob) : null;
+    const url = lightboxUrl || record.remoteUrl || '';
+    el.lightboxImg.src = url;
     el.lightboxMeta.textContent = record.prompt || '（没有记录提示词）';
     el.lightboxMeta.title = record.prompt || '';
-    el.lightboxDownload.href = urlFor(record);
-    el.lightboxDownload.download = `imagestudio-${record.id}.png`;
+    el.lightboxDownload.href = url;
+    el.lightboxDownload.download = `imagestudio-${record.id}.${extOf(record.mime || record.blob?.type)}`;
     el.lightbox.hidden = false;
   }
 
   function closeLightbox() {
     el.lightbox.hidden = true;
     el.lightboxImg.removeAttribute('src');
+    if (lightboxUrl) {
+      URL.revokeObjectURL(lightboxUrl);
+      lightboxUrl = null;
+    }
   }
 
   /* ---------------------------------------------------------------- 状态 */
@@ -1007,12 +1058,15 @@
   }
 
   function renderThumbs() {
+    releasePool('thumbs');
     el.thumbs.innerHTML = '';
     state.uploads.forEach((file, index) => {
       const wrap = document.createElement('div');
       wrap.className = 'thumb';
       const img = document.createElement('img');
-      img.src = URL.createObjectURL(file);
+      const objectUrl = URL.createObjectURL(file);
+      pools.thumbs.push(objectUrl);
+      img.src = objectUrl;
       img.alt = file.name;
       const del = document.createElement('button');
       del.type = 'button';
@@ -1155,6 +1209,23 @@
       if (e.target === el.lightbox) closeLightbox();
     });
     el.lightboxCopy.addEventListener('click', () => copyText(state.lightboxRecord?.prompt));
+    el.lightboxDelete.addEventListener('click', async () => {
+      const target = state.lightboxRecord;
+      if (!target) return;
+      closeLightbox();
+      await deleteRecord(target);
+      toast('已删除', 'ok');
+    });
+
+    el.btnClearHistory.addEventListener('click', async () => {
+      if (!state.records.length) return toast('没有可清空的历史', 'error');
+      if (!confirm('确定清空全部历史图片？此操作不可撤销')) return;
+      await dbClear();
+      state.records = [];
+      renderResults();
+      await refreshHistory();
+      toast('历史已清空', 'ok');
+    });
     el.lightboxDownload.addEventListener('click', (event) => {
       if (window.AndroidBridge && state.lightboxRecord) {
         event.preventDefault();

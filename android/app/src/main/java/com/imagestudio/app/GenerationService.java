@@ -30,7 +30,8 @@ public class GenerationService extends Service {
         if (label == null || label.isEmpty()) label = "正在生成图片…";
         createChannel();
         startForeground(NOTIF_ONGOING, build(label));
-        return START_STICKY;
+        // 不要在进程被回收后重启服务：那时 intent 为 null，只会挂出一条没人管的通知
+        return START_NOT_STICKY;
     }
 
     private void createChannel() {

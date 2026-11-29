@@ -205,13 +205,22 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public String saveImage(String base64, String name) {
+        public String saveImage(String base64, String name, String mime) {
+            String type = (mime == null || mime.isEmpty()) ? "image/png" : mime;
             try {
                 byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+
+                // Android 9 及以下写公共目录需要存储权限
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                        && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 2);
+                    return "err:请授予存储权限后重试";
+                }
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
-                    values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                    values.put(MediaStore.Images.Media.MIME_TYPE, type);
                     values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ImageStudio");
                     values.put(MediaStore.Images.Media.IS_PENDING, 1);
                     Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
