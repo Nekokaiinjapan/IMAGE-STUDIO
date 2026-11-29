@@ -5,7 +5,7 @@
   'use strict';
 
   const LS_KEY = 'imagestudio.v1';
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.0.1';
   const DB_NAME = 'imagestudio';
   const DB_STORE = 'records';
   const CUSTOM = '__custom__';
@@ -370,6 +370,8 @@
     const model = currentModel() || 'gpt-image-2';
     const legacy = /^dall-e/i.test(model);
     const p = { model, prompt: el.prompt.value.trim() };
+    // 数量：dall-e-3 只支持 1，其余 1~10
+    p.n = Math.max(1, Math.min(legacy ? 1 : 10, Number(el.n.value) || 1));
     const size = currentSize();
     if (size && size !== 'auto') p.size = size;
     if (!legacy) {
@@ -504,7 +506,8 @@
     setBusy(true);
     startTicker(stream ? '正在生成' : '请求已发出');
     keepAwake();
-    if (state.notify) window.AndroidBridge?.beginJob?.('正在生成图片…');
+    // 通知开关只决定要不要起前台服务；任务标记始终传，返回键才不会杀进程
+    window.AndroidBridge?.beginJob?.('正在生成图片…', state.notify);
 
     let endpoint = '';
     try {
@@ -577,7 +580,8 @@
       clearLive();
       setBusy(false);
       releaseAwake();
-      if (state.notify) window.AndroidBridge?.endJob?.();
+      // 无条件撤销：中途关掉通知也不会留下僵尸服务
+      window.AndroidBridge?.endJob?.();
     }
   }
 
@@ -616,24 +620,47 @@
     await collect({ data: [{ b64_json: completed.b64_json, media_type: completed.media_type }], usage: completed.usage }, meta);
   }
 
+  /** 兼容两种返回：b64_json（官方/多数接口）与 url（部分中转站） */
+  async function recordFromItem(item, meta) {
+    let blob = null;
+    let remoteUrl = null;
+
+    if (item.b64_json) {
+      blob = b64ToBlob(item.b64_json, item.media_type || 'image/png');
+    } else if (item.url) {
+      // 先尝试下载成 blob（可离线、可存相册）；跨域失败就退回远程地址
+      try {
+        const res = await fetch(item.url);
+        if (res.ok) blob = await res.blob();
+      } catch {
+        /* 跨域或网络失败，保留 url */
+      }
+      if (!blob) remoteUrl = item.url;
+    } else {
+      return null;
+    }
+
+    return {
+      id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      ts: Date.now(),
+      mode: meta.mode,
+      prompt: meta.prompt,
+      model: meta.model,
+      ms: Date.now() - meta.startedAt,
+      mime: blob?.type || 'image/png',
+      blob,
+      remoteUrl,
+    };
+  }
+
   async function collect(payload, meta) {
     const items = Array.isArray(payload.data) ? payload.data : [];
     if (!items.length) throw new Error('接口没有返回图片');
 
     const saved = [];
     for (const item of items) {
-      if (!item.b64_json) continue;
-      const mime = item.media_type || 'image/png';
-      const record = {
-        id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-        ts: Date.now(),
-        mode: meta.mode,
-        prompt: meta.prompt,
-        model: meta.model,
-        ms: Date.now() - meta.startedAt,
-        mime,
-        blob: b64ToBlob(item.b64_json, mime),
-      };
+      const record = await recordFromItem(item, meta);
+      if (!record) continue;
       await dbPut(record);
       saved.push(record);
     }
@@ -683,7 +710,8 @@
   /* ---------------------------------------------------------------- 渲染 */
 
   function urlFor(record) {
-    return URL.createObjectURL(record.blob);
+    if (record.blob) return URL.createObjectURL(record.blob);
+    return record.remoteUrl || '';
   }
 
   function renderResults() {
@@ -704,10 +732,22 @@
 
   async function saveRecord(record) {
     const name = `imagestudio-${record.id}.png`;
+    let blob = record.blob;
+    // 只有远程地址的记录（中转站返回 url 且跨域下载失败）在这里再试一次
+    if (!blob && record.remoteUrl) {
+      try {
+        const res = await fetch(record.remoteUrl);
+        if (res.ok) blob = await res.blob();
+      } catch {
+        /* 忽略 */
+      }
+    }
+    if (!blob) return toast('这张图没有可保存的数据（远程图片无法下载）', 'error');
+
     const bridge = window.AndroidBridge;
     if (bridge && typeof bridge.saveImage === 'function') {
       try {
-        const buffer = new Uint8Array(await record.blob.arrayBuffer());
+        const buffer = new Uint8Array(await blob.arrayBuffer());
         const result = String(bridge.saveImage(bytesToBase64(buffer), name));
         if (result.startsWith('ok')) toast('已保存到相册', 'ok');
         else toast(`保存失败：${result.slice(3) || result}`, 'error');
@@ -716,7 +756,7 @@
       }
       return;
     }
-    const url = urlFor(record);
+    const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = name;

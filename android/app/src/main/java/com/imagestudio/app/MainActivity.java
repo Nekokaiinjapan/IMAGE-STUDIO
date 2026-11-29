@@ -44,6 +44,8 @@ public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
     private static final int REQ_PICK_FILE = 1001;
+    /** 是否有生成任务在跑（JS 通过桥来设置），用于返回键与 onDestroy 判断 */
+    private volatile boolean jobRunning = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -150,15 +152,19 @@ public class MainActivity extends Activity {
 
     /** 给网页用的原生桥：把 base64 图片写进系统相册 */
     private class Bridge {
-        /** 生成开始：拉起前台服务，切后台不被冻结 */
+        /** 生成开始：标记任务在跑；开了通知才拉起前台服务 */
         @JavascriptInterface
-        public void beginJob(String label) {
-            runOnUiThread(() -> GenerationService.start(MainActivity.this, label));
+        public void beginJob(String label, boolean withService) {
+            jobRunning = true;
+            if (withService) {
+                runOnUiThread(() -> GenerationService.start(MainActivity.this, label));
+            }
         }
 
         /** 生成结束：撤掉前台服务 */
         @JavascriptInterface
         public void endJob() {
+            jobRunning = false;
             runOnUiThread(() -> GenerationService.stop(MainActivity.this));
         }
 
@@ -244,10 +250,25 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // 正在生成时，返回键只把任务切到后台，不销毁 Activity（否则请求会断、通知会卡住）
+        if (jobRunning) {
+            moveTaskToBack(true);
+            return;
+        }
         if (web != null && web.canGoBack()) {
             web.goBack();
         } else {
             super.onBackPressed();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        // Activity 真的被销毁时，别留下关不掉的前台通知
+        if (jobRunning) {
+            GenerationService.stop(this);
+            jobRunning = false;
+        }
+        super.onDestroy();
     }
 }
