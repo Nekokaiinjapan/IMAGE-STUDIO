@@ -5,7 +5,7 @@
   'use strict';
 
   const LS_KEY = 'imagestudio.v1';
-  const APP_VERSION = '1.0.2';
+  const APP_VERSION = '1.0.3';
   const DB_NAME = 'imagestudio';
   const DB_STORE = 'records';
   const CUSTOM = '__custom__';
@@ -66,7 +66,6 @@
     resolutionField: $('#resolutionField'), resolution: $('#resolution'),
     quality: $('#quality'), background: $('#background'), format: $('#format'), n: $('#n'),
     compression: $('#compression'), moderation: $('#moderation'), fidelity: $('#fidelity'),
-    uploadMode: $('#uploadMode'),
     btnRun: $('#btnRun'), btnCancel: $('#btnCancel'), status: $('#status'),
     results: $('#results'), empty: $('#empty'),
     history: $('#history'), historyEmpty: $('#historyEmpty'), historyCount: $('#historyCount'),
@@ -155,7 +154,21 @@
       await navigator.clipboard.writeText(value);
       toast('提示词已复制', 'ok');
     } catch {
-      toast('复制失败，请长按选择', 'error');
+      // 旧 WebView 里 clipboard API 可能被拒，退回 execCommand
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = value;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok) toast('提示词已复制', 'ok');
+        else toast('复制失败，请长按选择', 'error');
+      } catch {
+        toast('复制失败，请长按选择', 'error');
+      }
     }
   }
 
@@ -337,6 +350,12 @@
       sizeField.hidden = state.provider === 'openrouter' && caps && !(caps.aspect_ratio?.length);
     }
 
+    // 细节保真只对 gpt-image-1.x 有效，其他情况隐藏，别摆个没用的选项
+    const fidelityField = el.fidelity?.closest('.field');
+    if (fidelityField) {
+      fidelityField.hidden = state.provider === 'openrouter' || !/^gpt-image-1(\.|-)/.test(currentModel());
+    }
+
     if (state.provider !== 'openrouter' || !list.length) {
       el.resolutionField.hidden = true;
       el.resolution.innerHTML = '';
@@ -398,6 +417,11 @@
       }
       const mod = el.moderation.value;
       if (mod && mod !== 'auto') p.moderation = mod;
+      // 细节保真只有 gpt-image-1.x 支持，其他模型传了会报错
+      if (/^gpt-image-1(\.|-)/.test(model)) {
+        const fid = el.fidelity ? el.fidelity.value : 'auto';
+        if (fid && fid !== 'auto') p.input_fidelity = fid;
+      }
     } else {
       p.response_format = 'b64_json';
     }
@@ -445,13 +469,6 @@
       reader.readAsDataURL(file);
     });
 
-  function b64ToBlob(b64, mime = 'image/png') {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new Blob([bytes], { type: mime });
-  }
-
   function apiUrl(kind) {
     const base = state.baseUrl.replace(/\/+$/, '');
     if (state.provider === 'openrouter') return `${base}/images`;
@@ -477,7 +494,9 @@
   async function endpointCount(model) {
     try {
       const base = state.baseUrl.replace(/\/+$/, '');
-      const res = await fetch(`${base}/images/models/${encodeURIComponent(model)}/endpoints`);
+      // 按段编码，别把 openai/gpt-image 里的 / 变成 %2F
+      const path = String(model).split('/').map(encodeURIComponent).join('/');
+      const res = await fetch(`${base}/images/models/${path}/endpoints`);
       if (!res.ok) return null;
       const data = await res.json();
       return Array.isArray(data.endpoints) ? data.endpoints.length : null;
@@ -521,7 +540,9 @@
     window.AndroidBridge?.beginJob?.('正在生成图片…', state.notify);
 
     let endpoint = '';
-    try {
+    const meta = { startedAt, prompt, model: currentModel(), mode: state.mode };
+
+    const attempt = async (useStream) => {
       endpoint = apiUrl(state.mode);
       let res;
 
@@ -535,17 +556,17 @@
         form.append('model', currentModel());
         form.append('prompt', prompt);
         if (state.mask) form.append('mask', state.mask, 'mask.png');
-        if (stream) form.append('stream', 'true');
+        if (useStream) form.append('stream', 'true');
         res = await fetch(endpoint, { method: 'POST', headers: headers(false), body: form, signal: controller.signal });
       } else if (state.mode === 'edit') {
         const refs = [];
         for (const f of state.uploads) refs.push({ type: 'image_url', image_url: { url: await dataUrlOf(f) } });
         const body = { ...buildOpenRouterParams(), input_references: refs };
-        if (stream) body.stream = true;
+        if (useStream) body.stream = true;
         res = await fetch(endpoint, { method: 'POST', headers: headers(true), body: JSON.stringify(body), signal: controller.signal });
       } else {
         const params = state.provider === 'openrouter' ? buildOpenRouterParams() : buildOpenAIParams();
-        if (stream) params.stream = true;
+        if (useStream) params.stream = true;
         res = await fetch(endpoint, { method: 'POST', headers: headers(true), body: JSON.stringify(params), signal: controller.signal });
       }
 
@@ -560,14 +581,29 @@
         }
         if (!res.ok) {
           const msg = payload?.error?.message || payload?.message || text.slice(0, 200) || `HTTP ${res.status}`;
-          throw new Error(humanError(res.status, msg));
+          const err = new Error(humanError(res.status, msg));
+          err.status = res.status;
+          err.upstream = msg;
+          throw err;
         }
         if (!payload) throw new Error('接口返回了无法解析的内容');
-        await collect(payload, { startedAt, prompt, model: currentModel(), mode: state.mode });
+        await collect(payload, meta);
         return;
       }
 
-      await consumeStream(res, { startedAt, prompt, model: currentModel(), mode: state.mode });
+      await consumeStream(res, meta);
+    };
+
+    try {
+      try {
+        await attempt(stream);
+      } catch (err) {
+        // 上游不认 stream 时自动退回普通请求重试一次
+        const streamRejected = stream && err.name !== 'AbortError' && err.status === 400 && /stream|partial/i.test(err.upstream || '');
+        if (!streamRejected) throw err;
+        toast('该模型不支持流式，已改用普通请求重试');
+        await attempt(false);
+      }
     } catch (err) {
       if (err.name === 'AbortError') {
         setStatus('已取消');
@@ -637,18 +673,44 @@
     await collect({ data: [{ b64_json: completed.b64_json, media_type: completed.media_type }], usage: completed.usage }, meta);
   }
 
+  /** 按文件头判断真实格式，不依赖接口给的元数据 */
+  function sniffMime(bytes) {
+    if (!bytes || bytes.length < 12) return null;
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg';
+    if (String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === 'WEBP') return 'image/webp';
+    return null;
+  }
+
+  function mimeFromFormat(fmt) {
+    const f = String(fmt || '').toLowerCase();
+    if (f === 'jpeg' || f === 'jpg') return 'image/jpeg';
+    if (f === 'webp') return 'image/webp';
+    if (f === 'png') return 'image/png';
+    return null;
+  }
+
   /** 兼容两种返回：b64_json（官方/多数接口）与 url（部分中转站） */
-  async function recordFromItem(item, meta) {
+  async function recordFromItem(item, meta, outputFormat) {
     let blob = null;
     let remoteUrl = null;
 
     if (item.b64_json) {
-      blob = b64ToBlob(item.b64_json, item.media_type || 'image/png');
+      const bin = atob(item.b64_json);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      // 优先级：文件头 > 接口字段 > 顶层 output_format > 兜底
+      const mime = sniffMime(bytes) || item.media_type || mimeFromFormat(outputFormat) || 'image/png';
+      blob = new Blob([bytes], { type: mime });
     } else if (item.url) {
       // 先尝试下载成 blob（可离线、可存相册）；跨域失败就退回远程地址
       try {
         const res = await fetch(item.url);
-        if (res.ok) blob = await res.blob();
+        if (res.ok) {
+          const raw = await res.blob();
+          const bytes = new Uint8Array(await raw.arrayBuffer());
+          blob = new Blob([bytes], { type: sniffMime(bytes) || raw.type || 'image/png' });
+        }
       } catch {
         /* 跨域或网络失败，保留 url */
       }
@@ -664,7 +726,7 @@
       prompt: meta.prompt,
       model: meta.model,
       ms: Date.now() - meta.startedAt,
-      mime: blob?.type || 'image/png',
+      mime: blob?.type || mimeFromFormat(outputFormat) || 'image/png',
       blob,
       remoteUrl,
     };
@@ -675,12 +737,19 @@
     if (!items.length) throw new Error('接口没有返回图片');
 
     const saved = [];
+    let saveFailed = false;
     for (const item of items) {
-      const record = await recordFromItem(item, meta);
+      const record = await recordFromItem(item, meta, payload.output_format);
       if (!record) continue;
-      await dbPut(record);
+      // 存储写满不该影响展示：图已经花钱生成了，先让它出来
+      try {
+        await dbPut(record);
+      } catch {
+        saveFailed = true;
+      }
       saved.push(record);
     }
+    if (saveFailed) toast('本地存储写入失败（可能已满），这张图不会出现在历史里', 'error');
     if (!saved.length) throw new Error('返回数据里没有图片');
 
     state.records.unshift(...saved);
@@ -1218,7 +1287,9 @@
     });
 
     el.btnClearHistory.addEventListener('click', async () => {
-      if (!state.records.length) return toast('没有可清空的历史', 'error');
+      // 判断依据是历史栏/库，而不是本次会话的 state.records（重启后它是空的）
+      const hasHistory = el.history.children.length > 0 || state.records.length > 0;
+      if (!hasHistory) return toast('没有可清空的历史', 'error');
       if (!confirm('确定清空全部历史图片？此操作不可撤销')) return;
       await dbClear();
       state.records = [];

@@ -29,8 +29,8 @@ android {
         applicationId 'com.imagestudio.app'
         minSdk 24
         targetSdk 33
-        versionCode 17
-        versionName '1.0.2'
+        versionCode 18
+        versionName '1.0.3'
     }
 
     buildTypes {
