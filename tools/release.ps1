@@ -1,20 +1,29 @@
-# Image Studio 发布脚本
+﻿# Image Studio GitHub 发布脚本
 #
-#   .\tools\release.ps1 -Version 1.0.4            # 构建 + 提交 + 打 tag
-#   .\tools\release.ps1 -Version 1.0.4 -Push      # 顺带推送分支和 tag
+# 用法：
+#   .\tools\release.ps1 -Version 1.0.5                       # 改版本 + 同步 + 构建验签 + git commit/tag
+#   .\tools\release.ps1 -Version 1.0.5 -Push                 # 顺带推送分支和 tag 到 GitHub
+#   .\tools\release.ps1 -Version 1.0.5 -GhRelease            # 一键推送并创建/更新 GitHub Release（自动上传 APK）
+#   .\tools\release.ps1 -Version 1.0.5 -GhRelease -Notes "修复图片编辑问题"
+#   .\tools\release.ps1 -Version 1.0.5 -SkipBuild -GhRelease # 已打好包，直接提交、推送并发 GitHub Release
+#   .\tools\release.ps1 -Version 1.0.5 -SkipGit              # 仅本地升版本、同步资源并打包验签
 #
-# 做六件事：
-#   1. versionCode +1，versionName 写成 -Version
-#   2. web/app.js 里的 APP_VERSION 同步
-#   3. web/* 同步到 android/app/src/main/assets/
-#   4. 用 gradlew 构建 release（需要 android/keystore.properties）
-#   5. apksigner 验签并打印指纹，产物拷到 dist/
-#   6. git commit + tag
+# 流程：
+#   1. 同步 android/app/build.gradle（同版本不重复自增 versionCode）与 web/app.js APP_VERSION
+#   2. 同步 web/* 静态资源到 android/app/src/main/assets/
+#   3. gradlew assembleRelease 构建 release APK（有 android/keystore.properties 用正式签名）
+#   4. apksigner 验签并打印证书指纹，归档到 dist/ImageStudio-<Version>.apk
+#   5. git commit + tag（-SkipGit 可跳过）
+#   6. 推送分支与 tag 到 GitHub，并可选通过 gh CLI 创建/更新 GitHub Release 上传 APK
 
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [switch]$Push,
-    [switch]$SkipBuild
+    [switch]$GhRelease,
+    [string]$Notes = '',
+    [switch]$Draft,
+    [switch]$SkipBuild,
+    [switch]$SkipGit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,30 +34,32 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "版本号格式不对，应为 1.2.3 这样的三段式"
 }
 
+$tag = "v$Version"
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
 # ---------- 1. 版本号 ----------
 $gradleFile = Join-Path $root 'android\app\build.gradle'
-$gradle = Get-Content $gradleFile -Raw
+$gradle = Get-Content $gradleFile -Raw -Encoding utf8
 $oldCode = [int]([regex]::Match($gradle, 'versionCode (\d+)').Groups[1].Value)
 $currentName = [regex]::Match($gradle, "versionName '([\d.]+)'").Groups[1].Value
 
 if ($currentName -eq $Version) {
-    # 重复执行同一个版本时不重复加 versionCode
     $newCode = $oldCode
     Write-Host "版本已是 $Version，versionCode 保持 $newCode" -ForegroundColor Yellow
 } else {
     $newCode = $oldCode + 1
     $gradle = [regex]::Replace($gradle, 'versionCode \d+', "versionCode $newCode")
     $gradle = [regex]::Replace($gradle, "versionName '[\d.]+'", "versionName '$Version'")
-    Set-Content $gradleFile $gradle -NoNewline -Encoding utf8
+    [System.IO.File]::WriteAllText($gradleFile, $gradle, $utf8NoBom)
     Write-Host "版本：$Version（versionCode $newCode）" -ForegroundColor Cyan
 }
 
 $appJsFile = Join-Path $root 'web\app.js'
-$appJs = Get-Content $appJsFile -Raw
-$appJs = [regex]::Replace($appJs, "const APP_VERSION = '[\d.]+';", "const APP_VERSION = '$Version';")
-Set-Content $appJsFile $appJs -NoNewline -Encoding utf8
-
-Write-Host "版本：$Version（versionCode $newCode）" -ForegroundColor Cyan
+$appJs = Get-Content $appJsFile -Raw -Encoding utf8
+$appJsUpdated = [regex]::Replace($appJs, "const APP_VERSION = '[\d.]+';", "const APP_VERSION = '$Version';")
+if ($appJsUpdated -ne $appJs) {
+    [System.IO.File]::WriteAllText($appJsFile, $appJsUpdated, $utf8NoBom)
+}
 
 # ---------- 2. 同步网页资源 ----------
 $webAssets = @('index.html', 'app.js', 'styles.css', 'caps.js', 'manifest.json',
@@ -60,24 +71,27 @@ foreach ($name in $webAssets) {
 }
 Write-Host "web -> assets 同步完成（$($webAssets.Count) 个文件）" -ForegroundColor Cyan
 
-# ---------- 3. 构建 ----------
+# ---------- 3. 环境检查 & 构建 ----------
+$javaOk = $false
+if ($env:JAVA_HOME) {
+    $javaExe = [System.IO.Path]::Combine($env:JAVA_HOME, 'bin', 'java.exe')
+    $javaOk = [System.IO.File]::Exists($javaExe)
+}
+if (-not $javaOk) {
+    $jbr = 'C:\Program Files\Android\Android Studio\jbr'
+    if ([System.IO.File]::Exists([System.IO.Path]::Combine($jbr, 'bin', 'java.exe'))) {
+        $env:JAVA_HOME = $jbr
+    } elseif (-not $SkipBuild) {
+        throw "找不到可用的 JDK，请先设置 JAVA_HOME（当前值：$env:JAVA_HOME）"
+    }
+}
+if (-not $env:ANDROID_SDK_ROOT -or -not [System.IO.Directory]::Exists($env:ANDROID_SDK_ROOT)) {
+    $env:ANDROID_SDK_ROOT = [System.IO.Path]::Combine($env:LOCALAPPDATA, 'Android', 'Sdk')
+}
+
 $apk = Join-Path $root 'android\app\build\outputs\apk\release\app-release.apk'
 
 if (-not $SkipBuild) {
-    # JAVA_HOME 可能指向不存在的旧路径，存在可用 java 才沿用
-    $javaOk = $env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))
-    if (-not $javaOk) {
-        $jbr = 'C:\Program Files\Android\Android Studio\jbr'
-        if (Test-Path (Join-Path $jbr 'bin\java.exe')) {
-            $env:JAVA_HOME = $jbr
-        } else {
-            throw "找不到可用的 JDK，请先设置 JAVA_HOME（当前值：$env:JAVA_HOME）"
-        }
-    }
-    if (-not $env:ANDROID_SDK_ROOT -or -not (Test-Path $env:ANDROID_SDK_ROOT)) {
-        $env:ANDROID_SDK_ROOT = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
-    }
-
     Write-Host "构建 release..." -ForegroundColor Cyan
     & (Join-Path $root 'android\gradlew.bat') -p (Join-Path $root 'android') assembleRelease --console=plain
     if ($LASTEXITCODE -ne 0) { throw '构建失败' }
@@ -92,32 +106,82 @@ $apksigner = if ($buildTools) { Join-Path $buildTools.FullName 'apksigner.bat' }
 
 if ($apksigner -and (Test-Path $apksigner)) {
     Write-Host "验签：" -ForegroundColor Cyan
-    & $apksigner verify --print-certs $apk | Select-String 'DN|SHA-256'
+    $verifyOut = & $apksigner verify --print-certs $apk 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "APK 验签失败：$verifyOut" }
+    $verifyOut | Select-String 'DN|SHA-256'
 } else {
     Write-Warning '没找到 apksigner，跳过验签'
 }
 
-# ---------- 5. 产物 ----------
+# ---------- 5. 归档产物 ----------
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $target = Join-Path $dist "ImageStudio-$Version.apk"
 Copy-Item $apk $target -Force
 Write-Host "产物：$target（$([math]::Round((Get-Item $target).Length / 1KB)) KB）" -ForegroundColor Green
 
-# ---------- 6. git ----------
+if ($SkipGit) {
+    Write-Host "已跳过 git 提交与发布。后续一键发布到 GitHub：" -ForegroundColor Yellow
+    Write-Host "  .\tools\release.ps1 -Version $Version -SkipBuild -GhRelease" -ForegroundColor Yellow
+    return
+}
+
+# ---------- 6. git commit & tag ----------
+$branch = (& git branch --show-current).Trim()
+if (-not $branch) { $branch = 'main' }
+
 & git add -A
 if ((& git status --porcelain)) {
-    & git commit -m "release: v$Version"
+    & git commit -m "release: $tag"
+    if ($LASTEXITCODE -ne 0) { throw 'git commit 失败' }
+    Write-Host "已提交：release: $tag" -ForegroundColor Cyan
 } else {
-    Write-Host '没有文件变更，跳过提交'
+    Write-Host '没有文件变更，跳过提交' -ForegroundColor Yellow
 }
-& git tag -f "v$Version"
-Write-Host "已打标签 v$Version" -ForegroundColor Cyan
 
-if ($Push) {
-    & git push origin main
-    & git push origin "v$Version" --force
-    Write-Host '已推送' -ForegroundColor Green
+& git tag -f $tag
+if ($LASTEXITCODE -ne 0) { throw "打标签 $tag 失败" }
+Write-Host "已打标签 $tag" -ForegroundColor Cyan
+
+# ---------- 7. 推送 & GitHub Release ----------
+$needPush = $Push -or $GhRelease
+if ($needPush) {
+    Write-Host "推送分支 $branch 和标签 $tag 到 GitHub..." -ForegroundColor Cyan
+    & git push origin $branch
+    if ($LASTEXITCODE -ne 0) { throw "推送分支 $branch 失败" }
+    & git push origin $tag --force
+    if ($LASTEXITCODE -ne 0) { throw "推送标签 $tag 失败" }
+    Write-Host '已推送到 GitHub' -ForegroundColor Green
 } else {
-    Write-Host '如需推送：git push origin main --tags --force' -ForegroundColor Yellow
+    Write-Host "如需推送并发布 GitHub Release：" -ForegroundColor Yellow
+    Write-Host "  .\tools\release.ps1 -Version $Version -SkipBuild -GhRelease" -ForegroundColor Yellow
+}
+
+if ($GhRelease) {
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $gh) {
+        throw '未找到 GitHub CLI (gh)，请先安装并执行 gh auth login'
+    }
+    Write-Host "发布 GitHub Release $tag ..." -ForegroundColor Cyan
+    & gh release view $tag *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Release $tag 已存在，覆盖上传 APK..." -ForegroundColor Yellow
+        & gh release upload $tag $target --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'gh release upload 失败' }
+        if ($Notes) {
+            & gh release edit $tag --notes $Notes
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit 失败' }
+        }
+    } else {
+        $ghArgs = @('release', 'create', $tag, $target, '--title', "Image Studio $tag")
+        if ($Notes) {
+            $ghArgs += @('--notes', $Notes)
+        } else {
+            $ghArgs += '--generate-notes'
+        }
+        if ($Draft) { $ghArgs += '--draft' }
+        & gh @ghArgs
+        if ($LASTEXITCODE -ne 0) { throw 'gh release create 失败' }
+    }
+    Write-Host "GitHub Release $tag 发布完成！" -ForegroundColor Green
 }

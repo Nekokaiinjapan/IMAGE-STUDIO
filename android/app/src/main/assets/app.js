@@ -5,7 +5,7 @@
   'use strict';
 
   const LS_KEY = 'imagestudio.v1';
-  const APP_VERSION = '1.0.4';
+  const APP_VERSION = '1.0.5';
   const DB_NAME = 'imagestudio';
   const DB_STORE = 'records';
   const CUSTOM = '__custom__';
@@ -58,7 +58,9 @@
 
   const el = {
     modeTabs: $('#modeTabs'), uploadBlock: $('#uploadBlock'), dropzone: $('#dropzone'),
-    fileInput: $('#fileInput'), thumbs: $('#thumbs'), maskInput: $('#maskInput'), maskName: $('#maskName'),
+    fileInput: $('#fileInput'), thumbs: $('#thumbs'), btnClearUploads: $('#btnClearUploads'),
+    maskRow: $('#maskRow'), maskInput: $('#maskInput'), btnPickMask: $('#btnPickMask'),
+    maskPreview: $('#maskPreview'), maskName: $('#maskName'), btnClearMask: $('#btnClearMask'),
     prompt: $('#prompt'), promptCount: $('#promptCount'), promptLabel: $('#promptLabel'),
     modelSelect: $('#modelSelect'), model: $('#model'),
     sizeSelect: $('#sizeSelect'), size: $('#size'),
@@ -76,7 +78,8 @@
     envKeyHint: $('#envKeyHint'), testResult: $('#testResult'),
     btnTest: $('#btnTest'), btnSettingsSave: $('#btnSettingsSave'), btnSettingsCancel: $('#btnSettingsCancel'),
     lightbox: $('#lightbox'), lightboxImg: $('#lightboxImg'), lightboxMeta: $('#lightboxMeta'),
-    lightboxDownload: $('#lightboxDownload'), lightboxClose: $('#lightboxClose'), lightboxCopy: $('#lightboxCopy'),
+    lightboxEdit: $('#lightboxEdit'), lightboxDownload: $('#lightboxDownload'),
+    lightboxClose: $('#lightboxClose'), lightboxCopy: $('#lightboxCopy'),
     lightboxDelete: $('#lightboxDelete'), btnClearHistory: $('#btnClearHistory'),
     toasts: $('#toasts'), btnClear: $('#btnClear'), btnOpenOutput: $('#btnOpenOutput'),
     promptChips: $('#promptChips'), uploadHint: $('#uploadHint'),
@@ -367,6 +370,45 @@
     el.resolutionField.hidden = false;
   }
 
+  function editLimit(model = currentModel()) {
+    const m = String(model || '').trim();
+    const caps = capsOf(m);
+    if (state.provider === 'openrouter' && caps) {
+      const ref = caps.input_references;
+      if (!Array.isArray(ref) || Number(ref[1]) <= 0) {
+        return { supported: false, min: 0, max: 0 };
+      }
+      return { supported: true, min: Number(ref[0]) || 0, max: Number(ref[1]) };
+    }
+    if (/^dall-e-3/i.test(m)) return { supported: false, min: 0, max: 0 };
+    if (/^dall-e-2/i.test(m)) return { supported: true, min: 1, max: 1 };
+    return { supported: true, min: 1, max: 16 };
+  }
+
+  function refreshEditUI() {
+    // OpenRouter 的 /images 接口不接受 mask 参数，直接隐藏遮罩行避免误导
+    if (el.maskRow) el.maskRow.hidden = state.provider === 'openrouter';
+    if (el.btnClearUploads) el.btnClearUploads.hidden = state.uploads.length === 0;
+    if (!el.uploadHint) return;
+
+    const limit = editLimit();
+    const count = state.uploads.length;
+    if (!limit.supported) {
+      el.uploadHint.textContent = '当前模型不支持图片编辑，请换用其他模型';
+      el.uploadHint.classList.add('is-error');
+      return;
+    }
+    if (count > limit.max) {
+      el.uploadHint.textContent = `已选 ${count} 张，超出当前模型上限（最多 ${limit.max} 张）`;
+      el.uploadHint.classList.add('is-error');
+      return;
+    }
+    el.uploadHint.classList.remove('is-error');
+    el.uploadHint.textContent = count
+      ? `已选 ${count} / ${limit.max} 张`
+      : `最多 ${limit.max} 张 · 从相册选`;
+  }
+
   function pickAspect(size, allowed) {
     const fallback = ['1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '21:9'];
     const list = Array.isArray(allowed) && allowed.length ? allowed : fallback;
@@ -390,8 +432,8 @@
 
   /* ---------------------------------------------------------------- 请求体 */
 
-  function buildOpenAIParams() {
-    const model = currentModel() || 'gpt-image-2';
+  function buildOpenAIParams(modelOverride) {
+    const model = modelOverride || currentModel() || 'gpt-image-2';
     const legacy = /^dall-e/i.test(model);
     const p = { model, prompt: el.prompt.value.trim() };
     // 数量：dall-e-3 只支持 1，其余 1~10
@@ -417,8 +459,8 @@
     return p;
   }
 
-  function buildOpenRouterParams() {
-    const model = currentModel();
+  function buildOpenRouterParams(modelOverride) {
+    const model = modelOverride || currentModel();
     const caps = capsOf(model);
     const p = { model, prompt: el.prompt.value.trim() };
 
@@ -458,9 +500,115 @@
       reader.readAsDataURL(file);
     });
 
-  function apiUrl(kind) {
+  function isHeicBytes(bytes) {
+    if (!bytes || bytes.length < 12) return false;
+    const ftyp = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+    if (ftyp !== 'ftyp') return false;
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    return /^(heic|heix|hevc|hevx|mif1|msf1)$/i.test(brand);
+  }
+
+  function safeUploadName(file, fallbackBase = 'image') {
+    const ext = extOf(file.type || 'image/png');
+    const raw = String(file.name || '').trim();
+    if (!raw || !/\.(png|jpe?g|webp)$/i.test(raw)) {
+      const stem = raw.replace(/\.[^.]+$/, '').replace(/[^\w.-]+/g, '_') || fallbackBase;
+      return `${stem}.${ext}`;
+    }
+    return raw;
+  }
+
+  /** 无损原分辨率转为 PNG（不缩小尺寸、不降质压缩），用于 HEIC 或非 PNG 遮罩转码 */
+  async function transcodeLosslessToPng(file, fallbackBase = 'image') {
+    let bitmap = null;
+    let img = null;
+    let url = null;
+    try {
+      let width = 0;
+      let height = 0;
+      if (typeof createImageBitmap === 'function') {
+        try {
+          bitmap = await createImageBitmap(file);
+          width = bitmap.width;
+          height = bitmap.height;
+        } catch {
+          bitmap = null;
+        }
+      }
+      if (!bitmap) {
+        url = URL.createObjectURL(file);
+        img = await new Promise((resolve, reject) => {
+          const elImg = new Image();
+          elImg.onload = () => resolve(elImg);
+          elImg.onerror = () => reject(new Error('decode failed'));
+          elImg.src = url;
+        });
+        width = img.naturalWidth;
+        height = img.naturalHeight;
+      }
+      if (!width || !height) throw new Error('empty image');
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(bitmap || img, 0, 0);
+      const pngBlob = await new Promise((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png');
+      });
+      const stem = String(file.name || fallbackBase).replace(/\.[^.]+$/, '') || fallbackBase;
+      return new File([pngBlob], `${stem}.png`, { type: 'image/png' });
+    } finally {
+      if (bitmap) bitmap.close?.();
+      if (url) URL.revokeObjectURL(url);
+    }
+  }
+
+  /** 不压缩原图：PNG/JPEG/WebP 原字节保留（仅补齐缺失后缀）；HEIC/HEIF 无损转成原分辨率 PNG */
+  async function normalizeUploadFile(file) {
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const sniffed = sniffMime(head);
+    const heic = isHeicBytes(head) || /heic|heif/i.test(file.type || '') || /\.(heic|heif)$/i.test(file.name || '');
+
+    if (sniffed && !heic) {
+      const fixedName = safeUploadName({ name: file.name, type: sniffed }, 'image');
+      if (file.name === fixedName && file.type === sniffed) return file;
+      return new File([file], fixedName, { type: sniffed, lastModified: file.lastModified });
+    }
+
+    if (heic || !sniffed) {
+      try {
+        return await transcodeLosslessToPng(file, 'image');
+      } catch {
+        throw new Error(
+          heic
+            ? `当前设备不支持直接解码 HEIC（${file.name || '图片'}），请先转为 JPG/PNG`
+            : `不支持的图片格式（${file.name || file.type || '未知'}）`
+        );
+      }
+    }
+    return file;
+  }
+
+  /** 遮罩必须为 PNG：PNG 原样保留，WebP 等无损转为保留 Alpha 的 PNG */
+  async function normalizeMaskFile(file) {
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const sniffed = sniffMime(head);
+    if (sniffed === 'image/png') {
+      const fixedName = safeUploadName({ name: file.name, type: 'image/png' }, 'mask');
+      if (file.name === fixedName && file.type === 'image/png') return file;
+      return new File([file], fixedName, { type: 'image/png', lastModified: file.lastModified });
+    }
+    try {
+      return await transcodeLosslessToPng(file, 'mask');
+    } catch {
+      throw new Error(`遮罩无法转为 PNG（${file.name || '未知文件'}），请选择 PNG 遮罩`);
+    }
+  }
+
+  function apiUrl(kind, provider = state.provider) {
     const base = state.baseUrl.replace(/\/+$/, '');
-    if (state.provider === 'openrouter') return `${base}/images`;
+    if (provider === 'openrouter') return `${base}/images`;
     return `${base}/images/${kind === 'edit' ? 'edits' : 'generations'}`;
   }
 
@@ -498,7 +646,6 @@
     if (state.busy) return;
     const prompt = el.prompt.value.trim();
     if (!prompt) return toast('先写点提示词吧', 'error');
-    if (state.mode === 'edit' && !state.uploads.length) return toast('图片编辑需要先选原图', 'error');
     if (!state.apiKey) {
       toast('还没填 API Key', 'error');
       return openSettings();
@@ -506,6 +653,14 @@
     if (!currentModel()) {
       toast('还没有选择模型，点「测试连接」拉取，或手填模型名', 'error');
       return;
+    }
+    if (state.mode === 'edit') {
+      const limit = editLimit(currentModel());
+      if (!limit.supported) return toast('当前模型不支持图片编辑，请换用其他模型', 'error');
+      if (!state.uploads.length) return toast('图片编辑需要先选原图', 'error');
+      if (state.uploads.length > limit.max) {
+        return toast(`当前模型最多支持 ${limit.max} 张原图，请先删掉多余图片`, 'error');
+      }
     }
 
     const n = Number(el.n.value) || 1;
@@ -530,31 +685,36 @@
 
     let endpoint = '';
     const meta = { startedAt, prompt, model: currentModel(), mode: state.mode };
+    // 锁存本次请求所需的服务类型与编辑原图/遮罩快照，防止等待或自动降级重试期间被界面改动影响
+    const runProvider = state.provider;
+    const uploadsSnapshot = state.uploads.slice();
+    const maskSnapshot = state.mask;
 
     const attempt = async (useStream) => {
-      endpoint = apiUrl(state.mode);
+      endpoint = apiUrl(meta.mode, runProvider);
       let res;
 
-      if (state.mode === 'edit' && state.provider !== 'openrouter') {
+      if (meta.mode === 'edit' && runProvider !== 'openrouter') {
         const form = new FormData();
-        for (const f of state.uploads) form.append(state.uploads.length > 1 ? 'image[]' : 'image', f, f.name);
-        const params = buildOpenAIParams();
+        const field = uploadsSnapshot.length > 1 ? 'image[]' : 'image';
+        for (const f of uploadsSnapshot) form.append(field, f, safeUploadName(f, 'image'));
+        const params = buildOpenAIParams(meta.model);
         for (const [k, v] of Object.entries(params)) {
           if (k !== 'model' && k !== 'prompt') form.append(k, String(v));
         }
-        form.append('model', currentModel());
+        form.append('model', meta.model);
         form.append('prompt', prompt);
-        if (state.mask) form.append('mask', state.mask, 'mask.png');
+        if (maskSnapshot) form.append('mask', maskSnapshot, safeUploadName(maskSnapshot, 'mask'));
         if (useStream) form.append('stream', 'true');
         res = await fetch(endpoint, { method: 'POST', headers: headers(false), body: form, signal: controller.signal });
-      } else if (state.mode === 'edit') {
+      } else if (meta.mode === 'edit') {
         const refs = [];
-        for (const f of state.uploads) refs.push({ type: 'image_url', image_url: { url: await dataUrlOf(f) } });
-        const body = { ...buildOpenRouterParams(), input_references: refs };
+        for (const f of uploadsSnapshot) refs.push({ type: 'image_url', image_url: { url: await dataUrlOf(f) } });
+        const body = { ...buildOpenRouterParams(meta.model), input_references: refs };
         if (useStream) body.stream = true;
         res = await fetch(endpoint, { method: 'POST', headers: headers(true), body: JSON.stringify(body), signal: controller.signal });
       } else {
-        const params = state.provider === 'openrouter' ? buildOpenRouterParams() : buildOpenAIParams();
+        const params = runProvider === 'openrouter' ? buildOpenRouterParams(meta.model) : buildOpenAIParams(meta.model);
         if (useStream) params.stream = true;
         res = await fetch(endpoint, { method: 'POST', headers: headers(true), body: JSON.stringify(params), signal: controller.signal });
       }
@@ -787,6 +947,7 @@
   // 对象 URL 分池管理，重绘前统一回收，避免长期使用内存只涨不降
   const pools = { results: [], history: [], thumbs: [] };
   let lightboxUrl = null;
+  let maskPreviewUrl = null;
 
   function makeUrl(record, poolName) {
     if (!record.blob) return record.remoteUrl || '';
@@ -906,6 +1067,12 @@
     save.textContent = '保存';
     save.addEventListener('click', () => saveRecord(record));
 
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'btn btn-sm';
+    edit.textContent = '编辑';
+    edit.addEventListener('click', () => sendRecordToEdit(record));
+
     const copy = document.createElement('button');
     copy.type = 'button';
     copy.className = 'btn btn-sm';
@@ -920,7 +1087,7 @@
       await deleteRecord(record);
     });
 
-    actions.append(save, copy, del);
+    actions.append(save, edit, copy, del);
     card.append(wrap, body, actions);
     return card;
   }
@@ -960,8 +1127,26 @@
     el.lightboxImg.src = url;
     el.lightboxMeta.textContent = record.prompt || '（没有记录提示词）';
     el.lightboxMeta.title = record.prompt || '';
+    el.lightboxEdit.hidden = false;
+    el.lightboxCopy.hidden = false;
+    el.lightboxDownload.hidden = false;
+    el.lightboxDelete.hidden = false;
     el.lightboxDownload.href = url;
     el.lightboxDownload.download = `imagestudio-${record.id}.${extOf(record.mime || record.blob?.type)}`;
+    el.lightbox.hidden = false;
+  }
+
+  function openFileLightbox(file, title) {
+    state.lightboxRecord = null;
+    if (lightboxUrl) URL.revokeObjectURL(lightboxUrl);
+    lightboxUrl = URL.createObjectURL(file);
+    el.lightboxImg.src = lightboxUrl;
+    el.lightboxMeta.textContent = title || file.name || '原图预览';
+    el.lightboxMeta.title = title || file.name || '';
+    el.lightboxEdit.hidden = true;
+    el.lightboxCopy.hidden = true;
+    el.lightboxDownload.hidden = true;
+    el.lightboxDelete.hidden = true;
     el.lightbox.hidden = false;
   }
 
@@ -1113,6 +1298,32 @@
     el.prompt.placeholder =
       mode === 'edit' ? '描述要怎么改，例如：把背景换成雪山日落' : '描述你想要的画面';
     el.btnRun.textContent = mode === 'edit' ? '开始编辑' : '生成图片';
+    refreshEditUI();
+  }
+
+  function renderMask() {
+    if (maskPreviewUrl) {
+      URL.revokeObjectURL(maskPreviewUrl);
+      maskPreviewUrl = null;
+    }
+    if (state.mask) {
+      maskPreviewUrl = URL.createObjectURL(state.mask);
+      el.maskPreview.src = maskPreviewUrl;
+      el.maskPreview.hidden = false;
+      el.maskName.textContent = state.mask.name;
+      el.btnClearMask.hidden = false;
+    } else {
+      el.maskPreview.removeAttribute('src');
+      el.maskPreview.hidden = true;
+      el.maskName.textContent = '可选（需带透明通道 PNG）';
+      el.btnClearMask.hidden = true;
+    }
+  }
+
+  function clearMask() {
+    state.mask = null;
+    el.maskInput.value = '';
+    renderMask();
   }
 
   function renderThumbs() {
@@ -1126,16 +1337,89 @@
       pools.thumbs.push(objectUrl);
       img.src = objectUrl;
       img.alt = file.name;
+      img.title = `图 ${index + 1} · 点击查看大图`;
+      img.addEventListener('click', () => openFileLightbox(file, `图 ${index + 1} · ${file.name}`));
+
+      const badge = document.createElement('span');
+      badge.className = 'thumb-index';
+      badge.textContent = String(index + 1);
+
       const del = document.createElement('button');
       del.type = 'button';
       del.textContent = '✕';
-      del.addEventListener('click', () => {
+      del.title = '移除';
+      del.setAttribute('aria-label', '移除');
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
         state.uploads.splice(index, 1);
         renderThumbs();
       });
-      wrap.append(img, del);
+      wrap.append(img, badge, del);
       el.thumbs.appendChild(wrap);
     });
+    refreshEditUI();
+  }
+
+  async function addUploadFiles(fileList) {
+    const raw = Array.from(fileList || []).filter(
+      (f) => f && ((f.type && f.type.startsWith('image/')) || /\.(png|jpe?g|webp|heic|heif|bmp|gif|avif)$/i.test(f.name || ''))
+    );
+    if (!raw.length) return toast('请选择图片文件', 'error');
+
+    const limit = editLimit();
+    const maxCap = limit.supported ? limit.max : 16;
+    const room = Math.max(0, maxCap - state.uploads.length);
+    if (room === 0) {
+      return toast(`已达当前模型上限（最多 ${maxCap} 张），请先删除部分原图`, 'error');
+    }
+
+    const picked = raw.slice(0, room);
+    const overflow = raw.length - picked.length;
+    let transcoded = 0;
+
+    for (const file of picked) {
+      try {
+        const wasHeic = /heic|heif/i.test(file.type || '') || /\.(heic|heif)$/i.test(file.name || '');
+        const normalized = await normalizeUploadFile(file);
+        if (wasHeic && normalized !== file) transcoded++;
+        state.uploads.push(normalized);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+
+    renderThumbs();
+    if (transcoded > 0) toast(`已将 ${transcoded} 张 HEIC 无损转为 PNG`, 'ok');
+    if (overflow > 0) toast(`当前模型最多支持 ${maxCap} 张原图，已忽略超出部分`, 'error');
+  }
+
+  async function sendRecordToEdit(record) {
+    if (!record) return;
+    let blob = record.blob;
+    if (!blob && record.remoteUrl) {
+      try {
+        const res = await fetch(record.remoteUrl);
+        if (res.ok) blob = await res.blob();
+      } catch {
+        /* 跨域或网络失败 */
+      }
+    }
+    if (!blob) return toast('这张图无法加载原图数据（远程图片跨域受限）', 'error');
+
+    const mime = blob.type || record.mime || 'image/png';
+    const file = new File([blob], `edit-${record.id}.${extOf(mime)}`, { type: mime });
+    setMode('edit');
+
+    const limit = editLimit();
+    const maxCap = limit.supported ? limit.max : 16;
+    if (state.uploads.length >= maxCap) {
+      toast(`已达当前模型上限（最多 ${maxCap} 张），请先删除部分原图`, 'error');
+    } else {
+      state.uploads.push(file);
+      renderThumbs();
+      toast(`已加入原图（图 ${state.uploads.length}）`, 'ok');
+    }
+    el.uploadBlock.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
   function bind() {
@@ -1162,15 +1446,36 @@
       el.promptCount.textContent = `${el.prompt.value.length} 字`;
     });
 
-    el.dropzone.addEventListener('click', () => el.fileInput.click());
-    el.fileInput.addEventListener('change', () => {
-      state.uploads.push(...Array.from(el.fileInput.files || []));
+    el.dropzone.addEventListener('click', (e) => {
+      if (e.target === el.fileInput) return;
+      el.fileInput.click();
+    });
+
+    el.fileInput.addEventListener('change', async () => {
+      const files = Array.from(el.fileInput.files || []);
       el.fileInput.value = '';
+      if (files.length) await addUploadFiles(files);
+    });
+    el.btnClearUploads.addEventListener('click', () => {
+      state.uploads = [];
       renderThumbs();
     });
-    el.maskInput.addEventListener('change', () => {
-      state.mask = el.maskInput.files[0] || null;
-      el.maskName.textContent = state.mask ? state.mask.name : '可选';
+
+    el.btnPickMask.addEventListener('click', () => el.maskInput.click());
+    el.maskPreview.addEventListener('click', () => {
+      if (state.mask) openFileLightbox(state.mask, `遮罩 · ${state.mask.name}`);
+    });
+    el.btnClearMask.addEventListener('click', clearMask);
+    el.maskInput.addEventListener('change', async () => {
+      const file = el.maskInput.files?.[0] || null;
+      el.maskInput.value = '';
+      if (!file) return;
+      try {
+        state.mask = await normalizeMaskFile(file);
+        renderMask();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
 
     el.modelSelect.addEventListener('change', () => {
@@ -1178,6 +1483,11 @@
       el.model.hidden = !custom;
       if (custom) el.model.focus();
       refreshResolution();
+      refreshEditUI();
+    });
+    el.model.addEventListener('input', () => {
+      refreshResolution();
+      refreshEditUI();
     });
     el.sizeSelect.addEventListener('change', () => {
       const custom = el.sizeSelect.value === CUSTOM;
@@ -1239,6 +1549,7 @@
         fillModels(list);
         setModel(preset().defaultModel || list[0] || '');
         refreshResolution();
+        refreshEditUI();
       }
       state.baseUrl = nextBase;
       // 地址是 OpenRouter 却选了别的服务类型 —— 必然 404，提前提醒
@@ -1265,6 +1576,12 @@
     el.lightboxClose.addEventListener('click', closeLightbox);
     el.lightbox.addEventListener('click', (e) => {
       if (e.target === el.lightbox) closeLightbox();
+    });
+    el.lightboxEdit.addEventListener('click', async () => {
+      const target = state.lightboxRecord;
+      if (!target) return;
+      closeLightbox();
+      await sendRecordToEdit(target);
     });
     el.lightboxCopy.addEventListener('click', () => copyText(state.lightboxRecord?.prompt));
     el.lightboxDelete.addEventListener('click', async () => {
@@ -1306,8 +1623,7 @@
     const strong = el.dropzone.querySelector('strong');
     const sub = el.dropzone.querySelector('span');
     if (strong) strong.textContent = '点击选择照片';
-    if (sub) sub.textContent = '从相册选，或直接拍照';
-    if (el.uploadHint) el.uploadHint.textContent = '最多 16 张 · 从相册选';
+    if (sub) sub.textContent = '从相册选择照片';
   }
 
   function boot() {
@@ -1317,8 +1633,10 @@
     setModel(preset().defaultModel);
     refreshResolution();
     setMode('generate');
+    renderMask();
     bind();
     adaptTouch();
+    refreshEditUI();
     updateKeyState();
     const versionEl = document.querySelector('#appVersion');
     if (versionEl) versionEl.textContent = `Image Studio v${APP_VERSION}`;

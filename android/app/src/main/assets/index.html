@@ -42,19 +42,25 @@
       <div class="field" id="uploadBlock" hidden>
         <div class="field-head">
           <span class="label">原图</span>
-          <span class="hint" id="uploadHint">最多 16 张 · 从相册选</span>
+          <div class="field-head-right">
+            <span class="hint" id="uploadHint">最多 16 张 · 从相册选</span>
+            <button type="button" id="btnClearUploads" class="btn-link" hidden>清空</button>
+          </div>
         </div>
         <div class="dropzone" id="dropzone">
-          <input type="file" id="fileInput" class="file-input" accept="image/png,image/jpeg,image/webp" multiple />
+          <input type="file" id="fileInput" class="file-input" accept="image/png,image/jpeg,image/webp,image/heic,image/heif" multiple />
           <strong>点击选择照片</strong>
-          <span>从相册选，或直接拍照</span>
+          <span>从相册选择照片</span>
         </div>
         <div class="thumbs" id="thumbs"></div>
-        <label class="mask-row">
+        <div class="mask-row" id="maskRow">
           <span>局部重绘遮罩</span>
-          <input type="file" id="maskInput" accept="image/png,image/webp" />
-          <span class="hint" id="maskName">可选</span>
-        </label>
+          <input type="file" id="maskInput" class="file-input" accept="image/png,image/webp" />
+          <button type="button" id="btnPickMask" class="btn btn-ghost btn-sm">选择遮罩</button>
+          <img id="maskPreview" class="mask-preview" alt="遮罩预览" hidden />
+          <span class="hint" id="maskName">可选（需带透明通道 PNG）</span>
+          <button type="button" id="btnClearMask" class="btn-link" hidden>清除</button>
+        </div>
       </div>
 
       <div class="field">
@@ -268,6 +274,7 @@
   <img id="lightboxImg" alt="生成结果" />
   <div class="lightbox-bar">
     <span id="lightboxMeta"></span>
+    <button type="button" class="btn btn-sm" id="lightboxEdit">编辑此图</button>
     <button type="button" class="btn btn-sm" id="lightboxCopy">复制提示词</button>
     <a class="btn btn-sm" id="lightboxDownload" href="#" download>保存</a>
     <button type="button" class="btn btn-sm" id="lightboxDelete">删除</button>
