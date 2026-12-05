@@ -62,7 +62,7 @@ if ($appJsUpdated -ne $appJs) {
 }
 
 # ---------- 2. 同步网页资源 ----------
-$webAssets = @('index.html', 'app.js', 'styles.css', 'caps.js', 'manifest.json',
+$webAssets = @('index.html', 'app.js', 'prompt-ai.js', 'styles.css', 'caps.js', 'manifest.json',
     'icon.png', 'icon-192.png', 'icon-512.png',
     'icon-night-192.png', 'icon-night-256.png', 'icon-night-512.png')
 foreach ($name in $webAssets) {
@@ -72,17 +72,36 @@ foreach ($name in $webAssets) {
 Write-Host "web -> assets 同步完成（$($webAssets.Count) 个文件）" -ForegroundColor Cyan
 
 # ---------- 3. 环境检查 & 构建 ----------
-$javaOk = $false
-if ($env:JAVA_HOME) {
-    $javaExe = [System.IO.Path]::Combine($env:JAVA_HOME, 'bin', 'java.exe')
-    $javaOk = [System.IO.File]::Exists($javaExe)
+function Get-JavaMajorVersion {
+    param([string]$HomeDir)
+    if (-not $HomeDir) { return 0 }
+    $javaExe = [System.IO.Path]::Combine($HomeDir, 'bin', 'java.exe')
+    if (-not [System.IO.File]::Exists($javaExe)) { return 0 }
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $verOut = (& $javaExe -version 2>&1) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $m = [regex]::Match($verOut, 'version "(\d+)(?:\.(\d+))?')
+    if (-not $m.Success) { return 0 }
+    $first = [int]$m.Groups[1].Value
+    if ($first -eq 1 -and $m.Groups[2].Success) { return [int]$m.Groups[2].Value }
+    return $first
 }
-if (-not $javaOk) {
+
+$javaMajor = Get-JavaMajorVersion $env:JAVA_HOME
+if ($javaMajor -lt 11) {
     $jbr = 'C:\Program Files\Android\Android Studio\jbr'
-    if ([System.IO.File]::Exists([System.IO.Path]::Combine($jbr, 'bin', 'java.exe'))) {
+    if ((Get-JavaMajorVersion $jbr) -ge 11) {
+        if ($env:JAVA_HOME) {
+            $reason = if ($javaMajor -gt 0) { "JDK $javaMajor（需要 11+）" } else { '不可用或低于 JDK 11' }
+            Write-Host "当前 JAVA_HOME $reason，已自动切换至 Android Studio JBR" -ForegroundColor Yellow
+        }
         $env:JAVA_HOME = $jbr
     } elseif (-not $SkipBuild) {
-        throw "找不到可用的 JDK，请先设置 JAVA_HOME（当前值：$env:JAVA_HOME）"
+        throw "找不到可用的 JDK 11+，请先设置 JAVA_HOME（当前值：$env:JAVA_HOME）"
     }
 }
 if (-not $env:ANDROID_SDK_ROOT -or -not [System.IO.Directory]::Exists($env:ANDROID_SDK_ROOT)) {
@@ -93,8 +112,15 @@ $apk = Join-Path $root 'android\app\build\outputs\apk\release\app-release.apk'
 
 if (-not $SkipBuild) {
     Write-Host "构建 release..." -ForegroundColor Cyan
-    & (Join-Path $root 'android\gradlew.bat') -p (Join-Path $root 'android') assembleRelease --console=plain
-    if ($LASTEXITCODE -ne 0) { throw '构建失败' }
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & (Join-Path $root 'android\gradlew.bat') -p (Join-Path $root 'android') assembleRelease --console=plain
+        $buildExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($buildExit -ne 0) { throw '构建失败' }
 }
 
 if (-not (Test-Path $apk)) { throw "找不到构建产物：$apk" }
@@ -106,8 +132,15 @@ $apksigner = if ($buildTools) { Join-Path $buildTools.FullName 'apksigner.bat' }
 
 if ($apksigner -and (Test-Path $apksigner)) {
     Write-Host "验签：" -ForegroundColor Cyan
-    $verifyOut = & $apksigner verify --print-certs $apk 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "APK 验签失败：$verifyOut" }
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $verifyOut = & $apksigner verify --print-certs $apk 2>&1
+        $verifyExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($verifyExit -ne 0) { throw "APK 验签失败：$verifyOut" }
     $verifyOut | Select-String 'DN|SHA-256'
 } else {
     Write-Warning '没找到 apksigner，跳过验签'
@@ -147,10 +180,20 @@ Write-Host "已打标签 $tag" -ForegroundColor Cyan
 $needPush = $Push -or $GhRelease
 if ($needPush) {
     Write-Host "推送分支 $branch 和标签 $tag 到 GitHub..." -ForegroundColor Cyan
-    & git push origin $branch
-    if ($LASTEXITCODE -ne 0) { throw "推送分支 $branch 失败" }
-    & git push origin $tag --force
-    if ($LASTEXITCODE -ne 0) { throw "推送标签 $tag 失败" }
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & git push origin $branch
+        $pushBranchExit = $LASTEXITCODE
+        if ($pushBranchExit -eq 0) {
+            & git push origin $tag --force
+            $pushTagExit = $LASTEXITCODE
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pushBranchExit -ne 0) { throw "推送分支 $branch 失败" }
+    if ($pushTagExit -ne 0) { throw "推送标签 $tag 失败" }
     Write-Host '已推送到 GitHub' -ForegroundColor Green
 } else {
     Write-Host "如需推送并发布 GitHub Release：" -ForegroundColor Yellow
@@ -163,15 +206,31 @@ if ($GhRelease) {
         throw '未找到 GitHub CLI (gh)，请先安装并执行 gh auth login'
     }
     Write-Host "发布 GitHub Release $tag ..." -ForegroundColor Cyan
-    & gh release view $tag *> $null
-    if ($LASTEXITCODE -eq 0) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & gh release view $tag 2>&1 | Out-Null
+        $releaseExists = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($releaseExists) {
         Write-Host "Release $tag 已存在，覆盖上传 APK..." -ForegroundColor Yellow
-        & gh release upload $tag $target --clobber
-        if ($LASTEXITCODE -ne 0) { throw 'gh release upload 失败' }
-        if ($Notes) {
-            & gh release edit $tag --notes $Notes
-            if ($LASTEXITCODE -ne 0) { throw 'gh release edit 失败' }
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & gh release upload $tag $target --clobber
+            $uploadExit = $LASTEXITCODE
+            $editExit = 0
+            if ($uploadExit -eq 0 -and $Notes) {
+                & gh release edit $tag --notes $Notes
+                $editExit = $LASTEXITCODE
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
+        if ($uploadExit -ne 0) { throw 'gh release upload 失败' }
+        if ($editExit -ne 0) { throw 'gh release edit 失败' }
     } else {
         $ghArgs = @('release', 'create', $tag, $target, '--title', "Image Studio $tag")
         if ($Notes) {
@@ -180,8 +239,15 @@ if ($GhRelease) {
             $ghArgs += '--generate-notes'
         }
         if ($Draft) { $ghArgs += '--draft' }
-        & gh @ghArgs
-        if ($LASTEXITCODE -ne 0) { throw 'gh release create 失败' }
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & gh @ghArgs
+            $createExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($createExit -ne 0) { throw 'gh release create 失败' }
     }
     Write-Host "GitHub Release $tag 发布完成！" -ForegroundColor Green
 }

@@ -66,9 +66,45 @@
       <div class="field">
         <div class="field-head">
           <span class="label" id="promptLabel">提示词</span>
-          <span class="hint" id="promptCount">0 字</span>
+          <div class="field-head-right">
+            <button type="button" id="btnUndoPrompt" class="btn-link" hidden>↩ 撤销优化</button>
+            <span class="hint" id="promptCount">0 字</span>
+          </div>
         </div>
         <textarea id="prompt" rows="5" placeholder="描述你想要的画面，例如：清晨的京都小巷，湿漉的青石板，暖色灯笼，胶片质感"></textarea>
+        <div class="prompt-ai-bar" id="promptAiBar">
+          <div class="prompt-ai-controls">
+            <select id="aiStyleSelect" aria-label="优化风格" title="优化方向">
+              <option value="detailed">细化扩写</option>
+              <option value="cinematic">写实摄影</option>
+              <option value="anime">二次元插画</option>
+              <option value="artistic">艺术风格化</option>
+              <option value="concise">精简提炼</option>
+            </select>
+            <select id="aiLangSelect" aria-label="输出语言" title="输出语言">
+              <option value="auto">跟随原文</option>
+              <option value="zh">中文</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+          <div class="prompt-ai-actions">
+            <button type="button" id="btnOptimizePrompt" class="btn btn-sm btn-ai">✨ AI 优化</button>
+            <button type="button" id="btnOpenAssistant" class="btn btn-sm btn-ghost">提示词助手</button>
+          </div>
+        </div>
+        <div class="optimize-preview" id="optimizePreview" hidden>
+          <div class="optimize-head">
+            <span class="optimize-badge" id="optimizeBadge">✨ AI 优化结果</span>
+            <button type="button" id="btnCloseOptimize" class="btn-link" title="关闭预览">关闭</button>
+          </div>
+          <div class="optimize-body" id="optimizePreviewText"></div>
+          <div class="optimize-foot">
+            <button type="button" id="btnApplyOptimize" class="btn btn-sm btn-ai">应用到提示词</button>
+            <button type="button" id="btnRetryOptimize" class="btn btn-sm btn-ghost">换一版</button>
+            <button type="button" id="btnCopyOptimize" class="btn btn-sm btn-ghost">复制</button>
+            <button type="button" id="btnRefineOptimize" class="btn btn-sm btn-ghost">继续微调</button>
+          </div>
+        </div>
         <div class="chips" id="promptChips">
           <button type="button" class="chip" data-prompt="胶片质感，柔和自然光，浅景深">胶片质感</button>
           <button type="button" class="chip" data-prompt="扁平矢量插画，简洁配色，白色背景">扁平插画</button>
@@ -203,61 +239,129 @@
       </div>
     </div>
 
-    <label class="field">
-      <span class="label">服务类型</span>
-      <select id="setProvider">
-        <option value="openai">OpenAI 官方 / 兼容中转</option>
-        <option value="openrouter">OpenRouter</option>
-        <option value="custom">自定义（OpenAI 兼容）</option>
-      </select>
-      <span class="hint" id="providerHint"></span>
-    </label>
-
-    <label class="field">
-      <span class="label">API 地址（Base URL）</span>
-      <input id="setBaseUrl" type="text" spellcheck="false" placeholder="https://api.openai.com/v1" />
-      <span class="hint">以 /v1 结尾；自定义时填中转站或自建服务地址</span>
-    </label>
-
-    <label class="field">
-      <span class="label">API Key</span>
-      <input id="setApiKey" type="password" spellcheck="false" placeholder="sk-..." autocomplete="off" />
-      <span class="hint" id="envKeyHint"></span>
-    </label>
-
-    <label class="check-row">
-      <input type="checkbox" id="setRemember" checked />
-      保存在这台设备上
-    </label>
-
-    <label class="check-row">
-      <input type="checkbox" id="setStream" checked />
-      流式预览（先看草稿再逐步变清晰）
-    </label>
-
-    <label class="check-row">
-      <input type="checkbox" id="setNotify" checked />
-      生成时显示通知
-    </label>
-    <p class="warn-hint" id="notifyWarning" hidden>
-      关闭通知后将无法后台运行：切到后台或锁屏时，生成可能被系统中断。
-    </p>
-
-    <div class="field">
-      <span class="label">主题</span>
-      <div class="theme-pick" id="themePick">
-        <button type="button" class="theme-option" data-theme-value="light">
-          <span class="theme-dot theme-dot-light"></span>
-          <span>白金模式</span>
-        </button>
-        <button type="button" class="theme-option" data-theme-value="dark">
-          <span class="theme-dot theme-dot-dark"></span>
-          <span>黑夜模式</span>
-        </button>
-      </div>
+    <div class="tabs dialog-tabs" id="settingsTabs">
+      <button type="button" class="tab is-active" data-settings-tab="image">图像生成</button>
+      <button type="button" class="tab" data-settings-tab="llm">提示词大模型</button>
     </div>
 
-    <div class="test-result" id="testResult"></div>
+    <div class="dialog-body">
+      <div class="settings-pane" id="settingsPaneImage">
+        <label class="field">
+          <span class="label">服务类型</span>
+          <select id="setProvider">
+            <option value="openai">OpenAI 官方 / 兼容中转</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="custom">自定义（OpenAI 兼容）</option>
+          </select>
+          <span class="hint" id="providerHint"></span>
+        </label>
+
+        <label class="field">
+          <span class="label">API 地址（Base URL）</span>
+          <input id="setBaseUrl" type="text" spellcheck="false" placeholder="https://api.openai.com/v1" />
+          <span class="hint">以 /v1 结尾；自定义时填中转站或自建服务地址</span>
+        </label>
+
+        <label class="field">
+          <span class="label">API Key</span>
+          <input id="setApiKey" type="password" spellcheck="false" placeholder="sk-..." autocomplete="off" />
+          <span class="hint" id="envKeyHint"></span>
+        </label>
+
+        <label class="check-row">
+          <input type="checkbox" id="setRemember" checked />
+          保存在这台设备上（生图与大模型 Key 均受此项控制）
+        </label>
+
+        <label class="check-row">
+          <input type="checkbox" id="setStream" checked />
+          流式预览（先看草稿再逐步变清晰）
+        </label>
+
+        <label class="check-row">
+          <input type="checkbox" id="setNotify" checked />
+          生成时显示通知
+        </label>
+        <p class="warn-hint" id="notifyWarning" hidden>
+          关闭通知后将无法后台运行：切到后台或锁屏时，生成可能被系统中断。
+        </p>
+
+        <div class="field">
+          <span class="label">主题</span>
+          <div class="theme-pick" id="themePick">
+            <button type="button" class="theme-option" data-theme-value="light">
+              <span class="theme-dot theme-dot-light"></span>
+              <span>白金模式</span>
+            </button>
+            <button type="button" class="theme-option" data-theme-value="dark">
+              <span class="theme-dot theme-dot-dark"></span>
+              <span>黑夜模式</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="test-result" id="testResult"></div>
+      </div>
+
+      <div class="settings-pane" id="settingsPaneLlm" hidden>
+        <div class="llm-reuse-row" id="llmReuseRow" hidden>
+          <span class="hint">生图已配置 API，可直接填入地址和 Key：</span>
+          <button type="button" id="btnReuseImageApi" class="btn btn-sm btn-ghost">沿用生图配置</button>
+        </div>
+
+        <label class="field">
+          <span class="label">大模型服务商</span>
+          <select id="llmProvider"></select>
+          <span class="hint" id="llmProviderHint"></span>
+        </label>
+
+        <label class="field">
+          <span class="label">API 地址（Base URL）</span>
+          <input id="llmBaseUrl" type="text" spellcheck="false" placeholder="https://api.deepseek.com/v1" />
+          <span class="hint" id="llmUrlHint">支持标准前缀或中转站地址，末尾斜杠自动处理</span>
+        </label>
+
+        <label class="field">
+          <span class="label">API Key</span>
+          <input id="llmApiKey" type="password" spellcheck="false" placeholder="sk-..." autocomplete="off" />
+        </label>
+
+        <label class="field">
+          <span class="label">对话模型</span>
+          <select id="llmModelSelect"></select>
+          <input id="llmModelCustom" type="text" placeholder="输入自定义模型 ID，例如 deepseek-flash" spellcheck="false" autocomplete="off" hidden />
+          <span class="hint">点击左下角「测试连接」可验证 Key 并自动拉取该接口的可用模型</span>
+        </label>
+
+        <div class="params">
+          <label class="field">
+            <span class="label">默认优化方向</span>
+            <select id="llmDefaultStyle">
+              <option value="detailed">细化扩写</option>
+              <option value="cinematic">写实摄影</option>
+              <option value="anime">二次元插画</option>
+              <option value="artistic">艺术风格化</option>
+              <option value="concise">精简提炼</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="label">默认输出语言</span>
+            <select id="llmDefaultLang">
+              <option value="auto">跟随原文</option>
+              <option value="zh">中文</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="llmStream" checked />
+          流式输出（边生成边显示提示词内容）
+        </label>
+
+        <div class="test-result" id="llmTestResult"></div>
+      </div>
+    </div>
 
     <div class="version-line" id="appVersion"></div>
 
@@ -267,6 +371,52 @@
       <button type="button" id="btnSettingsSave" class="btn btn-primary">保存</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="assistantDialog" class="dialog assistant-dialog">
+  <div class="assistant-shell">
+    <div class="assistant-head">
+      <div class="assistant-title-wrap">
+        <h2>✨ 提示词助手</h2>
+        <button type="button" id="assistantModelPill" class="pill is-warn pill-btn" title="点击配置提示词大模型">
+          <i class="dot"></i><span class="txt">未配置大模型</span>
+        </button>
+      </div>
+      <div class="assistant-head-actions">
+        <button type="button" id="btnAssistantClear" class="btn btn-ghost btn-sm">清空</button>
+        <button type="button" id="btnAssistantSettings" class="btn btn-ghost btn-sm">配置</button>
+        <button type="button" id="btnAssistantClose" class="btn btn-ghost btn-sm" aria-label="关闭">✕</button>
+      </div>
+    </div>
+
+    <div class="assistant-context">
+      <label class="check-row check-row-sm">
+        <input type="checkbox" id="assistantIncludeCtx" checked />
+        附带当前画布信息
+      </label>
+      <span class="hint assistant-ctx-summary" id="assistantCtxSummary"></span>
+    </div>
+
+    <div class="assistant-messages" id="assistantMessages">
+      <div class="assistant-unconfigured" id="assistantUnconfigured" hidden>
+        <strong>还没有配置提示词大模型</strong>
+        <p>填上任意大模型服务商（如 DeepSeek、OpenAI、OpenRouter、Gemini、Claude、硅基流动、通义千问等）与 API Key，即可帮你润色提示词、提供多风格方案或解答写法问题。</p>
+        <button type="button" id="btnAssistantGoConfig" class="btn btn-primary btn-sm">去配置大模型</button>
+      </div>
+      <div class="assistant-welcome" id="assistantWelcome">
+        <p class="assistant-welcome-title">想要什么样的画面？直接告诉我想法，或点下方快捷问题：</p>
+        <div class="assistant-starters" id="assistantStarters"></div>
+      </div>
+    </div>
+
+    <div class="assistant-composer">
+      <textarea id="assistantInput" rows="2" placeholder="输入你的画面想法、修改要求，或询问提示词技巧…"></textarea>
+      <div class="assistant-send-col">
+        <button type="button" id="btnAssistantSend" class="btn btn-primary btn-sm">发送</button>
+        <button type="button" id="btnAssistantStop" class="btn btn-ghost btn-sm" hidden>停止</button>
+      </div>
+    </div>
+  </div>
 </dialog>
 
 <div class="lightbox" id="lightbox" hidden>
@@ -289,6 +439,7 @@
 <div class="toast-wrap" id="toasts"></div>
 
 <script src="./caps.js"></script>
+<script src="./prompt-ai.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>
